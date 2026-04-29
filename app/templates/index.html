@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="pl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{{ app_name }}</title>
+    <link rel="stylesheet" href="{{ url_for('static', path='/styles.css') }}" />
+  </head>
+  <body>
+    <main class="layout">
+      <section class="hero">
+        <div>
+          <p class="eyebrow">FastAPI + MQTT</p>
+          <h1>{{ app_name }}</h1>
+          <p class="lead">
+            Aplikacja WWW rejestruje włączniki dopiero po potwierdzeniu przez MQTT, pozwala zmieniać
+            stan oświetlenia i śledzi łączny czas świecenia.
+          </p>
+        </div>
+        <div class="status-card">
+          <p>Broker MQTT</p>
+          <strong id="mqtt-status">sprawdzanie...</strong>
+          <span>{{ mqtt_host }}:{{ mqtt_port }}</span>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Dodaj nowy włącznik</h2>
+        <form id="create-switch-form" class="row">
+          <input
+            id="switch-name"
+            name="name"
+            type="text"
+            maxlength="120"
+            placeholder="Na przykład: Salon"
+            required
+          />
+          <button type="submit">Zarejestruj przez MQTT</button>
+        </form>
+        <p id="feedback" class="feedback"></p>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Włączniki światła</h2>
+          <button id="refresh-button" class="secondary">Odśwież</button>
+        </div>
+        <div id="switches" class="switch-grid">
+          <p class="empty">Brak włączników. Dodaj pierwszy, aby rozpocząć symulację.</p>
+        </div>
+      </section>
+    </main>
+
+    <script>
+      const switchesContainer = document.getElementById("switches");
+      const feedback = document.getElementById("feedback");
+      const mqttStatus = document.getElementById("mqtt-status");
+      const form = document.getElementById("create-switch-form");
+      const refreshButton = document.getElementById("refresh-button");
+
+      function formatDate(value) {
+        if (!value) {
+          return "brak";
+        }
+        return new Date(value).toLocaleString("pl-PL");
+      }
+
+      function formatDuration(totalSeconds) {
+        const hours = Math.floor(totalSeconds / 3600);
+        const minutes = Math.floor((totalSeconds % 3600) / 60);
+        const seconds = totalSeconds % 60;
+        return `${hours}h ${minutes}m ${seconds}s`;
+      }
+
+      function setFeedback(message, isError = false) {
+        feedback.textContent = message;
+        feedback.dataset.state = isError ? "error" : "success";
+      }
+
+      async function loadHealth() {
+        const response = await fetch("/health");
+        const health = await response.json();
+        mqttStatus.textContent = health.mqtt_connected ? "połączony" : "brak połączenia";
+        mqttStatus.dataset.state = health.mqtt_connected ? "ok" : "error";
+      }
+
+      function renderSwitch(switchEntry) {
+        const { switch: lightSwitch, stats } = switchEntry;
+        return `
+          <article class="switch-card ${lightSwitch.state}">
+            <div class="switch-card-header">
+              <div>
+                <h3>${lightSwitch.name}</h3>
+                <p class="uuid">${lightSwitch.id}</p>
+              </div>
+              <span class="badge">${lightSwitch.state === "on" ? "WŁĄCZONE" : "WYŁĄCZONE"}</span>
+            </div>
+            <dl>
+              <div>
+                <dt>Łączny czas świecenia</dt>
+                <dd>${formatDuration(stats.total_on_seconds)}</dd>
+              </div>
+              <div>
+                <dt>Aktualna sesja</dt>
+                <dd>${formatDuration(stats.current_session_seconds)}</dd>
+              </div>
+              <div>
+                <dt>Zapisane sesje</dt>
+                <dd>${stats.completed_session_count}</dd>
+              </div>
+              <div>
+                <dt>Uruchomiono o</dt>
+                <dd>${formatDate(stats.last_started_at)}</dd>
+              </div>
+            </dl>
+            <div class="button-row">
+              <button onclick="changeState('${lightSwitch.id}', 'on')" ${lightSwitch.state === "on" ? "disabled" : ""}>
+                Włącz
+              </button>
+              <button class="secondary" onclick="changeState('${lightSwitch.id}', 'off')" ${lightSwitch.state === "off" ? "disabled" : ""}>
+                Wyłącz
+              </button>
+            </div>
+          </article>
+        `;
+      }
+
+      async function loadSwitches() {
+        const response = await fetch("/api/switches");
+        const items = await response.json();
+
+        if (!items.length) {
+          switchesContainer.innerHTML =
+            '<p class="empty">Brak włączników. Dodaj pierwszy, aby rozpocząć symulację.</p>';
+          return;
+        }
+
+        switchesContainer.innerHTML = items.map(renderSwitch).join("");
+      }
+
+      async function createSwitch(event) {
+        event.preventDefault();
+        const name = document.getElementById("switch-name").value.trim();
+        if (!name) {
+          setFeedback("Podaj nazwę włącznika.", true);
+          return;
+        }
+
+        setFeedback("Trwa oczekiwanie na potwierdzenie rejestracji po MQTT...");
+        const response = await fetch("/api/switches", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+        });
+
+        if (!response.ok) {
+          const error = await response.json();
+          setFeedback(error.detail ?? "Nie udało się zarejestrować włącznika.", true);
+          return;
+        }
+
+        document.getElementById("switch-name").value = "";
+        setFeedback("Włącznik został zarejestrowany.");
+        await Promise.all([loadSwitches(), loadHealth()]);
+      }
+
+      async function changeState(switchId, state) {
+        const response = await fetch(`/api/switches/${switchId}/state`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ state }),
+        });
+
+        if (!response.ok) {
+          const error = await response.json();
+          setFeedback(error.detail ?? "Nie udało się zmienić stanu.", true);
+          return;
+        }
+
+        setFeedback(`Stan włącznika został zmieniony na ${state.toUpperCase()}.`);
+        await loadSwitches();
+      }
+
+      window.changeState = changeState;
+      form.addEventListener("submit", createSwitch);
+      refreshButton.addEventListener("click", async () => {
+        await Promise.all([loadSwitches(), loadHealth()]);
+        setFeedback("Widok został odświeżony.");
+      });
+
+      Promise.all([loadSwitches(), loadHealth()]).catch(() => {
+        setFeedback("Nie udało się załadować danych aplikacji.", true);
+      });
+      setInterval(loadSwitches, 5000);
+      setInterval(loadHealth, 5000);
+    </script>
+  </body>
+</html>
+
